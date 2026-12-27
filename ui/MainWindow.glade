@@ -199,7 +199,7 @@
   </object>
   <object class="GtkWindow" id="ui_main_window">
     <property name="can-focus">False</property>
-    <property name="window-position">center</property>
+    <property name="window-position">none</property>
     <property name="default-width">500</property>
     <property name="icon-name">eta-menu</property>
     <property name="decorated">False</property>
