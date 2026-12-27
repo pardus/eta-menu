@@ -176,10 +176,129 @@ class MainWindow(object):
             GLib.idle_add(self.create_user_pinned_apps_from_file)
             GLib.idle_add(self.set_desktop_apps)
 
+    def _parse_cinnamon_panel_config(self, panels_enabled, enabled_applets, applet_uuid="menu@etap.org.tr"):
+        """Resolve (monitor_index, panel_position, panel_side) for the panel hosting the menu applet."""
+        target_panel_id = None
+        panel_side = None
+
+        for applet in enabled_applets or []:
+            parts = applet.split(":")
+            if len(parts) >= 4 and parts[3] == applet_uuid:
+                panel_key = parts[0].strip()
+                if panel_key.startswith("panel"):
+                    target_panel_id = panel_key[len("panel"):]
+                side = parts[1].strip().lower()
+                if side in ("left", "right"):
+                    panel_side = side
+                break
+
+        if target_panel_id is None:
+            for applet in enabled_applets or []:
+                if applet_uuid in applet:
+                    parts = applet.split(":")
+                    if len(parts) >= 3:
+                        panel_key = parts[0].strip()
+                        if panel_key.startswith("panel"):
+                            target_panel_id = panel_key[len("panel"):]
+                        side = parts[1].strip().lower()
+                        if side in ("left", "right"):
+                            panel_side = side
+                    break
+
+        selected_panel = None
+        for entry in panels_enabled or []:
+            parts = entry.split(":")
+            if len(parts) < 3:
+                continue
+            if target_panel_id is not None and parts[0].strip() == target_panel_id:
+                selected_panel = parts
+                break
+
+        if selected_panel is None and panels_enabled:
+            parts = panels_enabled[0].split(":")
+            if len(parts) >= 3:
+                selected_panel = parts
+
+        if selected_panel is None:
+            return None, None, panel_side
+
+        try:
+            monitor_num = int(selected_panel[1].strip())
+        except ValueError:
+            monitor_num = None
+
+        panel_position = selected_panel[2].strip().lower()
+        if panel_position not in ("top", "bottom", "left", "right"):
+            panel_position = None
+
+        return monitor_num, panel_position, panel_side
+
+    def _compute_target_position(self, workarea, geometry, window_width, window_height,
+                                 panel_position, menu_panel_side):
+        """Compute (target_x, target_y, gravity) anchored to the active panel edge."""
+        if panel_position not in ("top", "bottom", "left", "right"):
+            if workarea.y > geometry.y:
+                panel_position = "top"
+            elif (workarea.y + workarea.height) < (geometry.y + geometry.height):
+                panel_position = "bottom"
+            elif workarea.x > geometry.x:
+                panel_position = "left"
+            elif (workarea.x + workarea.width) < (geometry.x + geometry.width):
+                panel_position = "right"
+            else:
+                panel_position = "bottom"
+
+        align_right = (panel_position == "right") or (
+            panel_position in ("top", "bottom") and menu_panel_side == "right"
+        )
+        align_top = (panel_position == "top") or (
+            panel_position in ("left", "right") and menu_panel_side == "left"
+        )
+
+        if align_right:
+            target_x = workarea.x + workarea.width - window_width
+        else:
+            target_x = workarea.x
+
+        if align_top:
+            target_y = workarea.y
+        else:
+            target_y = workarea.y + workarea.height - window_height
+
+        target_x = max(workarea.x, target_x)
+        target_y = max(workarea.y, target_y)
+
+        if align_top and align_right:
+            gravity = Gdk.Gravity.NORTH_EAST
+        elif align_top:
+            gravity = Gdk.Gravity.NORTH_WEST
+        elif align_right:
+            gravity = Gdk.Gravity.SOUTH_EAST
+        else:
+            gravity = Gdk.Gravity.SOUTH_WEST
+
+        return target_x, target_y, gravity
+
+    def _reposition_after_show(self, workarea, geometry, panel_position, menu_panel_side):
+        self._reposition_idle_id = None
+        if not self.ui_main_window.get_visible():
+            return False
+        alloc = self.ui_main_window.get_allocation()
+        win_w = alloc.width
+        win_h = alloc.height
+        if win_w <= 1 or win_h <= 1:
+            win_w, win_h = self.ui_main_window.get_size()
+        target_x, target_y, gravity = self._compute_target_position(
+            workarea, geometry, win_w, win_h, panel_position, menu_panel_side
+        )
+        self.ui_main_window.set_gravity(gravity)
+        self.ui_main_window.move(target_x, target_y)
+        return False
+
     def control_display(self):
         print("in control_display")
         try:
-            def get_panel_monitor():
+            def get_panel_info():
                 display = Gdk.Display.get_default()
                 n_monitors = display.get_n_monitors()
                 primary = display.get_primary_monitor()
@@ -195,7 +314,7 @@ class MainWindow(object):
                     if mon != primary:
                         cinnamon_monitors.append(mon)
 
-                # Strategy 1: Detect monitor using Cinnamon GSettings configuration
+                # Strategy 1: Detect monitor, panel position, and side from Cinnamon GSettings
                 try:
                     schema_source = Gio.SettingsSchemaSource.get_default()
                     schema = schema_source.lookup("org.cinnamon", True) if schema_source else None
@@ -205,32 +324,31 @@ class MainWindow(object):
 
                     settings = Gio.Settings.new_full(schema, None, None)
                     panels = settings.get_strv("panels-enabled")
+                    applets = settings.get_strv("enabled-applets")
 
                     if not panels:
                         raise Exception("panels-enabled GSettings entry is empty")
 
-                    parts = panels[0].split(":")
-                    if len(parts) < 3:
-                        raise Exception("Invalid panels-enabled format: {}".format(panels[0]))
+                    monitor_num, panel_position, panel_side = self._parse_cinnamon_panel_config(
+                        panels, applets
+                    )
 
-                    monitor_num = int(parts[1])
-                    panel_position = parts[2].lower()
-
-                    if monitor_num < 0 or monitor_num >= len(cinnamon_monitors):
+                    if monitor_num is None or monitor_num < 0 or monitor_num >= len(cinnamon_monitors):
                         raise Exception("Panel monitor index out of bounds: {}".format(monitor_num))
 
                     print(
-                        "Cinnamon panel monitor found via GSettings (mapped index {}), position: {}".format(monitor_num,
-                                                                                                            panel_position))
+                        "Cinnamon panel monitor found via GSettings (mapped index {}), position: {}, side: {}".format(
+                            monitor_num, panel_position, panel_side
+                        )
+                    )
 
-                    # Return immediately when found via GSettings
-                    return cinnamon_monitors[monitor_num], panel_position
+                    return cinnamon_monitors[monitor_num], panel_position, panel_side
 
                 except Exception as e:
                     print("Cinnamon panel GSettings detection failed: {}".format(e))
                     print("Falling back to workarea detection")
 
-                # Strategy 2: Fallback to physical workarea geometry check
+                # Strategy 2: Fallback to physical workarea geometry check (all 4 edges)
                 for mon in cinnamon_monitors:
                     geometry = mon.get_geometry()
                     workarea = mon.get_workarea()
@@ -240,101 +358,70 @@ class MainWindow(object):
                             workarea.width != geometry.width or
                             workarea.height != geometry.height):
 
-                        # Infer panel position from workarea geometry offsets
                         panel_position = None
                         if workarea.y > geometry.y:
                             panel_position = "top"
                         elif (workarea.y + workarea.height) < (geometry.y + geometry.height):
                             panel_position = "bottom"
+                        elif workarea.x > geometry.x:
+                            panel_position = "left"
+                        elif (workarea.x + workarea.width) < (geometry.x + geometry.width):
+                            panel_position = "right"
 
-                        print("Monitor with panel found via workarea detection")
+                        print("Monitor with panel found via workarea detection: {}".format(panel_position))
 
-                        # Return immediately when found via workarea
-                        return mon, panel_position
+                        return mon, panel_position, None
 
                 # Strategy 3: Ultimate fallback to primary or default monitor
                 if primary:
                     print("Fallback to primary monitor")
-                    return primary, None
+                    return primary, None, None
 
                 print("Fallback to default monitor get_monitor(0)")
-                return display.get_monitor(0), None
+                return display.get_monitor(0), None, None
 
-            def get_menu_panel_side():
-                try:
-                    schema_source = Gio.SettingsSchemaSource.get_default()
-                    schema = schema_source.lookup("org.cinnamon", True)
-
-                    if schema is None:
-                        raise Exception("Cinnamon settings schema is not installed")
-
-                    settings = Gio.Settings.new_full(schema, None, None)
-                    applets = settings.get_strv("enabled-applets")
-
-                    # Find the menu applet and get its panel side.
-                    for applet in applets:
-                        if "menu@etap.org.tr" in applet:
-                            parts = applet.split(":")
-
-                            if len(parts) >= 3:
-                                panel_side = parts[1].lower()
-
-                                if panel_side in ("left", "right"):
-                                    print("menu applet found on panel side: {}".format(panel_side))
-                                    return panel_side
-
-                    raise Exception("menu applet not found")
-
-                except Exception as e:
-                    print("menu panel side detection failed: {}".format(e))
-                    return None
-
-            monitor, panel_position = get_panel_monitor()
-            menu_panel_side = get_menu_panel_side()
+            monitor, panel_position, menu_panel_side = get_panel_info()
 
             geometry = monitor.get_geometry()
+            workarea = monitor.get_workarea()
             w = geometry.width
             h = geometry.height
 
             width = int(w / 3)
-            height = int(h / 1.4)
+            height = min(int(h / 1.4), workarea.height)
 
             if self.UserSettings.config_window_remember_size:
                 if self.UserSettings.config_window_width == 0 and self.UserSettings.config_window_height == 0:
                     print("first run without config, so setting the window size as dynamically {} {}".format(width, height))
+                    target_w, target_h = width, height
                     self.ui_main_window.resize(width, height)
                     self.UserSettings.write_config(window_width=width, window_height=height)
                     self.user_settings()
                 else:
-                    self.ui_main_window.resize(self.UserSettings.config_window_width,
-                                               self.UserSettings.config_window_height)
+                    target_w = min(self.UserSettings.config_window_width, workarea.width)
+                    target_h = min(self.UserSettings.config_window_height, workarea.height)
+                    self.ui_main_window.resize(target_w, target_h)
             else:
                 self.ui_main_window.resize(1, height)
+                natural_size = self.ui_main_window.get_preferred_size()[1]
+                target_w = min(max(natural_size.width, self.ui_main_window.get_size()[0]), workarea.width)
+                target_h = min(max(natural_size.height, height), workarea.height)
 
-            workarea = monitor.get_workarea()
-            window_width = self.ui_main_window.get_size()[0]
+            target_x, target_y, gravity = self._compute_target_position(
+                workarea, geometry, target_w, target_h, panel_position, menu_panel_side
+            )
 
-            # Position the menu on the left or right side of the panel.
-            if menu_panel_side == "right":
-                target_x = workarea.x + workarea.width - window_width
-            else:
-                target_x = workarea.x
-
-            # Position the window based on panel position from GSettings.
-            if panel_position == "top":
-                target_y = workarea.y
-            elif panel_position == "bottom":
-                window_height = self.ui_main_window.get_size()[1]
-                target_y = workarea.y + workarea.height - window_height
-            else:
-                # Fallback check when GSettings position is unavailable.
-                if workarea.y > geometry.y:
-                    target_y = workarea.y
-                else:
-                    window_height = self.ui_main_window.get_size()[1]
-                    target_y = workarea.y + workarea.height - window_height
-
+            self.ui_main_window.set_gravity(gravity)
             self.ui_main_window.move(target_x, target_y)
+
+            # Re-apply once after GTK finishes sizing/mapping so dynamic width/height
+            # (especially when window_remember_size is False) never shifts the menu edge.
+            pending_id = getattr(self, "_reposition_idle_id", None)
+            if pending_id is not None:
+                GLib.source_remove(pending_id)
+            self._reposition_idle_id = GLib.idle_add(
+                self._reposition_after_show, workarea, geometry, panel_position, menu_panel_side
+            )
 
         except Exception as e:
             print("control_display: {}".format(e))
